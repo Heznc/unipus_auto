@@ -75,19 +75,24 @@
         answeredCount = 0;
         aiDetectedSelectors = null;
         welearnAnswers = null;
-        handleScan((scanResult) => {
-          if (scanResult && scanResult.success) {
-            startAnswering();
-          } else if (scanResult?.referenceOnly) {
-            // 参考文本题只展示示例，不点击或提交题目控件。
-            return;
-          } else {
-            sendLog("warning", scanResult?.message || "扫描未发现题目");
-            sendComplete();
-          }
-        });
+        handleStartFlow();
         sendResponse({ success: true });
         break;
+
+      // 自动下一步：由面板显式触发一次（用于测试或补跑）
+      case "autoAdvance":
+        runAutoAdvanceOnly().then((ok) => sendResponse({ success: ok }));
+        return true;
+
+      // 面板重开时确认循环是否还在跑
+      case "getAutoState":
+        sendResponse({
+          loopActive: autoLoopActive,
+          rounds: autoLoopRounds,
+          pageKind: detectPageKind(),
+        });
+        break;
+
       case "stop":
         stopAnswering();
         sendResponse({ success: true });
@@ -1145,7 +1150,8 @@ ${payload}`;
     }
 
     isRunning = false;
-    sendComplete();
+    // 自动循环期间不发 complete，否则面板会把「停止」复位成「自动答题」。
+    if (!autoLoopActive) sendComplete();
   }
 
   // 找到题目中第一个有效的元素用于定位
@@ -2224,9 +2230,827 @@ ${payload}`;
     element.blur();
   }
 
+  // ===== 可编辑提示词 =====
+  const PROMPT_KEY = "promptSettings";
+  const PROMPT_DEFAULTS = {
+    // 评论题：{material} 会被替换成题目素材
+    comment: [
+      "你在替一名大学生回复课堂讨论区。要求：",
+      "1. 用与讨论题目相同的语言回答；题目是中文就用中文，是英文就用英文",
+      "2. 2 到 3 句，40 到 70 词，口语一点，像学生随手写的，不要写成作文",
+      "3. 不要用破折号、分号、括号堆砌；不要 markdown、不要 emoji、不要编号",
+      "4. 不要用 In conclusion / Moreover / Furthermore / delve 这类书面套话",
+      "5. 不要提到 AI、不要说自己是被生成的",
+      "6. 只输出正文，不要任何解释或标题",
+      "",
+      "讨论题目：",
+      "{material}",
+    ].join("\n"),
+    // 附加到每道题提示词末尾，用来指定语言或格式偏好
+    answerExtra: "答案语言与题目保持一致：中文题目用中文作答，英文题目用英文作答。",
+  };
+  let promptSettings = { ...PROMPT_DEFAULTS };
+
+  async function loadPromptSettings() {
+    try {
+      const r = await chrome.storage.local.get([PROMPT_KEY]);
+      const s = r[PROMPT_KEY] || {};
+      promptSettings = {
+        comment: typeof s.comment === "string" && s.comment.trim() ? s.comment : PROMPT_DEFAULTS.comment,
+        answerExtra:
+          typeof s.answerExtra === "string" ? s.answerExtra : PROMPT_DEFAULTS.answerExtra,
+      };
+    } catch (_) {
+      promptSettings = { ...PROMPT_DEFAULTS };
+    }
+  }
+  loadPromptSettings();
+  try {
+    chrome.storage.onChanged.addListener((changes, area) => {
+      if (area === "local" && changes[PROMPT_KEY]) loadPromptSettings();
+    });
+  } catch (_) {}
+  const AUTO_SETTINGS_KEY = "autoNextSettings";
+  const AUTO_DEFAULTS = {
+    enabled: false,
+    submitWait: 1,      // 点提交前等多久
+    postSubmitWait: 10, // 提交后等多久再切题（部分题目有提交延迟）
+    readingWait: 30,    // 阅读题挂机时长
+    materialWait: 15,   // 材料题（纯正文页）停留时长
+    videoTailWait: 3,   // 视频播完后等待
+    commentWait: 8,     // 评论发布后等待
+  };
+
+  async function loadAutoSettings() {
+    try {
+      const r = await chrome.storage.local.get([AUTO_SETTINGS_KEY]);
+      const s = r[AUTO_SETTINGS_KEY] || {};
+      const num = (v, d) => {
+        const n = Number(v);
+        return Number.isFinite(n) && n >= 0 ? n : d;
+      };
+      return {
+        enabled: Boolean(s.enabled),
+        submitWait: num(s.submitWait, AUTO_DEFAULTS.submitWait),
+        postSubmitWait: num(s.postSubmitWait, AUTO_DEFAULTS.postSubmitWait),
+        readingWait: num(s.readingWait, AUTO_DEFAULTS.readingWait),
+        materialWait: num(s.materialWait, AUTO_DEFAULTS.materialWait),
+        videoTailWait: num(s.videoTailWait, AUTO_DEFAULTS.videoTailWait),
+        commentWait: num(s.commentWait, AUTO_DEFAULTS.commentWait),
+      };
+    } catch (_) {
+      return { ...AUTO_DEFAULTS };
+    }
+  }
+
+  // 页面属于哪一类
+  function detectPageKind() {
+    // 视频页要先分清是不是「视频 + 填空/选择」的混合题
+    if (document.querySelector(".question-video-player video, video.vjs-tech")) {
+      const scope = document.querySelector("#main-content") || document.body;
+      const hasInputs = scope.querySelectorAll(
+        "input[type='text'], input:not([type]), textarea, .question-inputbox-input"
+      ).length > 0;
+      const hasChoices =
+        scope.querySelectorAll(".option, .select-option, .scoop-input-wrapper").length > 0;
+      return hasInputs || hasChoices ? "video_question" : "video";
+    }
+    if (document.querySelector(".p-oral-personal-state")) return "oral";
+    // 评论／讨论题：输入框可能就在本页，也可能在 bbs.unipus.cn 的 iframe 里
+    if (document.querySelector(".ds-discussion-bottom-textArea textarea")) return "comment";
+    if (
+      document.querySelector(
+        ".discussion-title, [class*='discussion'], iframe[src*='bbs.unipus.cn'], iframe[id*='discuss']"
+      )
+    ) {
+      return "comment";
+    }
+    if (document.querySelector(".question-vocabulary, .vocActions")) return "vocabulary";
+    if (document.querySelector(".question-rich-text-read, .richText")) return "reading";
+
+    // 纯材料页（只有正文，没有输入框、没有可选项、也没有提交按钮）：
+    // 教材里「Vocabulary learning strategies」「Unit project / Overview」这类页面
+    // 就是一段 text-material，停留够时间平台才记录，不需要作答。
+    const main = document.querySelector("#main-content") || document.body;
+    const controls = main.querySelectorAll(
+      "input[type='text'], input:not([type]), textarea, " +
+      "[contenteditable='true'], .question-inputbox-input"
+    );
+    const hasChoices = main.querySelectorAll(".option, .select-option").length > 0;
+    const hasSubmit = !!document.querySelector(
+      ".question-common-course-page .btn, footer .btn"
+    );
+    if (!controls.length && !hasChoices && !hasSubmit) return "material";
+
+    return "question";
+  }
+
+  // 统一的确认弹窗处理：antd modal / layui / iKnow 都点一遍
+  async function confirmAnyDialog(timeoutMs = 3000) {
+    const deadline = Date.now() + timeoutMs;
+    const selectors = [
+      ".ant-modal-footer .ant-btn-primary",
+      ".ant-modal .ant-btn-primary",
+      ".ant-btn-primary",
+      ".layui-layer-btn0",
+      ".iKnow",
+      "[class*='dialog'] .btn",
+      "[class*='dialog'] [class*='btn']",
+    ];
+    while (Date.now() < deadline) {
+      for (const sel of selectors) {
+        const btns = Array.from(document.querySelectorAll(sel)).filter(isElementVisible);
+        const hit = btns.find((b) =>
+          /确定|确 定|我知道|提交|继续|好的|OK/i.test(b.textContent || "")
+        );
+        if (hit) {
+          hit.click();
+          await sleep(400);
+          return true;
+        }
+      }
+      await sleep(200);
+    }
+    return false;
+  }
+
+  // 页面上的提示条文字（提交被拒时平台会弹 ant-message）
+  function readToastText() {
+    const nodes = document.querySelectorAll(
+      ".ant-message-notice-content, .ant-message, [class*='message-notice']"
+    );
+    const parts = [];
+    nodes.forEach((n) => {
+      const s = (n.textContent || "").trim();
+      if (s) parts.push(s.slice(0, 80));
+    });
+    return parts.join(" | ");
+  }
+
+  // 按文字找可点的提交按钮（选择器匹配不到时的兜底）
+  function findSubmitByText() {
+    const keys = ["提 交", "提交", "确定提交", "继续提交"];
+    const all = document.querySelectorAll("a, button, span, div");
+    const hits = [];
+    all.forEach((el) => {
+      if (el.children.length > 2) return;
+      const txt = (el.textContent || "").trim();
+      if (!txt || txt.length > 8) return;
+      if (!keys.includes(txt)) return;
+      if (!isElementVisible(el)) return;
+      hits.push(el);
+    });
+    return hits.length ? hits[hits.length - 1] : null;
+  }
+
+  async function clickSubmitButton() {
+    const sels = [
+      ".question-common-course-page .btn",
+      ".question-common-course-page--with-tip .btn",
+      "footer .question-common-course-page .btn",
+      "footer .btn",
+    ];
+    let btn = null;
+    for (const sel of sels) {
+      const list = Array.from(document.querySelectorAll(sel)).filter(isElementVisible);
+      if (list.length) {
+        btn = list[list.length - 1];
+        break;
+      }
+    }
+    if (!btn) {
+      btn = findSubmitByText();
+      if (btn) sendLog("info", "提交按钮按文字匹配到");
+    }
+    if (!btn) {
+      sendLog("warning", "未找到提交按钮");
+      return false;
+    }
+
+    // 记录点击前后的画面指纹，用来判断提交是否真的生效
+    const before = (document.body.textContent || "").length + "|" +
+      document.querySelectorAll(".question-inputbox-input, input, textarea").length;
+
+    try { btn.scrollIntoView({ block: "center" }); } catch (_) {}
+    await sleep(200);
+    // 三个事件都发一遍，有些站点只挂 mousedown
+    try {
+      btn.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+      btn.dispatchEvent(new MouseEvent("mouseup", { bubbles: true }));
+      btn.click();
+    } catch (e) {
+      sendLog("warning", "点击提交出错：" + e.message);
+    }
+    await sleep(900);
+
+    const confirmed = await confirmAnyDialog(3000);
+    await sleep(1200);
+
+    const toast = readToastText();
+    const after = (document.body.textContent || "").length + "|" +
+      document.querySelectorAll(".question-inputbox-input, input, textarea").length;
+    const changed = before !== after;
+
+    if (toast) {
+      sendLog("warning", "提交后页面提示：" + toast);
+    }
+    if (!confirmed && !changed) {
+      sendLog("warning", "提交后页面没有变化，可能被判为未作答/校验未通过");
+    } else {
+      sendLog("info", confirmed ? "已提交（并确认弹窗）" : "已点击提交，页面已变化");
+    }
+    return true;
+  }
+  // 顶部：小题（胶囊）优先，小题到最右再点大题（方块）
+  function getSmallTasks() {
+    return Array.from(document.querySelectorAll(".pc-header-tasks-row .pc-task"));
+  }
+  function getBigTabs() {
+    return Array.from(document.querySelectorAll(".pc-tab-row .ant-col"));
+  }
+
+  // 点元素时优先点内部真正挂事件的节点，单纯 click 外层容器常常无效
+  function clickEl(el) {
+    if (!el) return false;
+    const target =
+      el.querySelector(".pc-tab-view-container") ||
+      el.querySelector(".pc-menu-node-name") ||
+      el;
+    try {
+      target.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+      target.dispatchEvent(new MouseEvent("mouseup", { bubbles: true }));
+      target.click();
+    } catch (_) {
+      return false;
+    }
+    return true;
+  }
+
+  function bigActiveIndex() {
+    return getBigTabs().findIndex((el) =>
+      /pc-header-tab-activity/.test(String(el.className || ""))
+    );
+  }
+
+  function smallActiveIndex() {
+    return getSmallTasks().findIndex((el) =>
+      /pc-header-task-activity/.test(String(el.className || ""))
+    );
+  }
+
+  async function goNextQuestion() {
+    const smalls = getSmallTasks();
+    const sIdx = smallActiveIndex();
+    if (sIdx >= 0 && sIdx < smalls.length - 1) {
+      clickEl(smalls[sIdx + 1]);
+      await sleep(1200);
+      await confirmAnyDialog(1500);
+      sendLog("info", `切换到下一小题（${sIdx + 2}/${smalls.length}）`);
+      return true;
+    }
+
+    const bigs = getBigTabs();
+    const bIdx = bigActiveIndex();
+    if (bIdx >= 0 && bIdx < bigs.length - 1) {
+      const want = bIdx + 1;
+      clickEl(bigs[want]);
+
+      // 等大题真正激活；点外层容器常常无效，这里验证后再补一次
+      let ok = false;
+      for (let i = 0; i < 10; i++) {
+        await sleep(250);
+        if (bigActiveIndex() === want) {
+          ok = true;
+          break;
+        }
+      }
+      if (!ok) {
+        sendLog("warning", "大题点击未生效，改用内部节点重试");
+        const inner = bigs[want].querySelector(".pc-tab-view-container");
+        clickEl(inner || bigs[want]);
+        for (let i = 0; i < 10; i++) {
+          await sleep(250);
+          if (bigActiveIndex() === want) {
+            ok = true;
+            break;
+          }
+        }
+      }
+      if (!ok) {
+        sendLog("error", "无法切换大题，停止推进");
+        return false;
+      }
+
+      await confirmAnyDialog(1500);
+      // 小题列表会整块重建，等它稳定后再点第一个
+      await sleep(700);
+      const s2 = getSmallTasks();
+      const target =
+        s2.find((el) => !/pc-header-task-activity/.test(String(el.className || ""))) || s2[0];
+      if (target) {
+        clickEl(target);
+        await sleep(1000);
+      }
+      sendLog("info", `切换到下一大题（${want + 1}/${bigs.length}）`);
+      return true;
+    }
+    return false;
+  }
+  // 大题与小题都到最右：点侧边栏目录的下一个节点
+  async function goNextSection() {
+    const nodes = Array.from(document.querySelectorAll(".pc-slider-menu-micro"));
+    const cur = nodes.findIndex(
+      (n) =>
+        /pc-menu-activity/.test(String(n.className || "")) ||
+        Boolean(n.querySelector(".pc-menu-activity"))
+    );
+    if (cur < 0) {
+      sendLog("warning", "未在目录中定位当前节点");
+      return false;
+    }
+    const next = nodes[cur + 1];
+    if (!next) {
+      sendLog("info", "目录已到最后一节，停止");
+      return false;
+    }
+    const target = next.querySelector(".pc-menu-node-name") || next;
+    target.click();
+    await sleep(1500);
+    await confirmAnyDialog(1500);
+    sendLog("info", `切换到下一节：${(target.textContent || "").trim()}`);
+    return true;
+  }
+
+  // 提交 → 下一题 → 下一节
+  // 返回 true 表示确实切换到了下一个题目/小节
+  async function advanceAfterDone(settings, submitFirst) {
+    if (submitFirst) {
+      // 提交前：短等待，避免上一次输入还没落库
+      if (settings.submitWait > 0) {
+        sendLog("info", `${settings.submitWait} 秒后提交`);
+        await waitAuto(settings.submitWait * 1000);
+      }
+      // 等待期间被停止，就不要提交了
+      if (autoAbort || !autoLoopActive) return false;
+      await clickSubmitButton();
+      // 提交后：有的题目提交是异步的，等它落库再切题，否则会切到下一题后又被弹回来
+      if (settings.postSubmitWait > 0) {
+        sendLog("info", `提交后等待 ${settings.postSubmitWait} 秒再切换`);
+        await waitAuto(settings.postSubmitWait * 1000);
+      }
+      await confirmAnyDialog(2000);
+    }
+    if (await goNextQuestion()) return true;
+    if (await goNextSection()) return true;
+    sendLog("info", "没有更多题目");
+    return false;
+  }
+
+  // 视频题：跳到最后 1 秒播放完，再等 N 秒
+  async function handleVideoPage(settings, opts = {}) {
+    const v = document.querySelector("video");
+    if (!v) {
+      sendLog("warning", "视频题未找到 video 元素");
+      return false;
+    }
+    sendLog("info", "视频题：跳到结尾播放");
+    try {
+      v.muted = true;
+      if (Number.isFinite(v.duration) && v.duration > 2) {
+        // 倒数第 2 秒开始播，让它自然走完
+        v.currentTime = Math.max(0, v.duration - 2);
+      }
+      await v.play().catch(() => {});
+      const t0 = Date.now();
+      while (Date.now() - t0 < 25000) {
+        if (autoAbort || !autoLoopActive) return false;
+        const left = Number.isFinite(v.duration) ? v.duration - v.currentTime : 99;
+        if (v.ended || left < 0.35) break;
+        // 有些播放器 seek 后会自动暂停，这里继续推
+        if (v.paused) await v.play().catch(() => {});
+        await sleep(200);
+      }
+    } catch (e) {
+      sendLog("warning", `视频播放失败: ${e.message}`);
+    }
+    if (!opts.skipTailWait && settings.videoTailWait > 0) {
+      await waitAuto(settings.videoTailWait * 1000);
+    }
+    return true;
+  }
+
+  // 单词卡：一直点「下一个」，直到进度到最后一个，再点一次翻到完成页
+  async function handleVocabularyPage(settings) {
+    const nextBtn = () =>
+      document.querySelector(".vocActions .action.next, .vocActions .next");
+
+    // 注意：不能拿「已学完全部…个生词啦」判完成 —— 那句话常驻在 swiper 的
+    // 最后一张 slide 里，DOM 一直有，判据会永远为真，于是原地反复点第一张。
+    const readRatio = () => {
+      const n = document.querySelector(".progress .ratio span:first-child");
+      const t = document.querySelector(".progress .ratio span:last-child");
+      const toInt = (el) => {
+        const v = parseInt((el && el.textContent || "").replace(/\D/g, ""), 10);
+        return Number.isFinite(v) ? v : null;
+      };
+      return { cur: toInt(n), total: toInt(t) };
+    };
+
+    let ratio = readRatio();
+    const total = ratio.total || 0;
+    sendLog("info", `单词卡：共 ${total || "?"} 个，开始逐个点「下一个」`);
+
+    let stuck = 0;
+    for (let i = 0; i < 400; i++) {
+      if (autoAbort || !autoLoopActive) return false;
+      const btn = nextBtn();
+      if (!btn) break;
+      if (/disabled/.test(String(btn.className || ""))) break;
+
+      clickEl(btn);
+      await sleep(700);
+
+      const now = readRatio();
+      if (total && now.cur != null && now.cur >= total) {
+        // 已到最后一个，再点一次翻到「已学完全部」页，让平台记录完成
+        await sleep(500);
+        const last = nextBtn();
+        if (last && !/disabled/.test(String(last.className || ""))) {
+          clickEl(last);
+          await sleep(1000);
+        }
+        sendLog("success", `单词卡：已学到最后一个（${now.cur}/${total}）`);
+        return true;
+      }
+
+      if (now.cur != null && ratio.cur != null && now.cur === ratio.cur) {
+        stuck++;
+        if (stuck === 3) {
+          // 进度不动，再补点一次
+          const again = nextBtn();
+          if (again) clickEl(again);
+          await sleep(800);
+        }
+        if (stuck >= 8) {
+          sendLog("warning", "单词卡：进度连续不变，停止点击");
+          break;
+        }
+      } else {
+        stuck = 0;
+      }
+      ratio = now;
+    }
+    sendLog("info", "单词卡：点击结束");
+    return true;
+  }
+  // 评论题：填 textarea 并点「发布」
+  // ===== 评论题 =====
+  // 平台把讨论区放在 bbs.unipus.cn 的 iframe 里，父页拿不到里面的 textarea，
+  // 所以父页只负责生成文字，填和发布交给 iframe 里的同款脚本（postMessage 通信）。
+
+  function buildCommentPrompt(material) {
+    const tpl = promptSettings.comment || PROMPT_DEFAULTS.comment;
+    const body = String(material || "").slice(0, 800);
+    if (tpl.includes("{material}")) return tpl.replace(/\{material\}/g, body);
+    return tpl + "\n\n" + body;
+  }
+
+  // 清掉模型爱加的装饰，避免一眼看出不是人写的
+  function cleanCommentText(raw) {
+    let s = String(raw || "");
+    s = s.replace(/```[\s\S]*?```/g, " ");
+    s = s.replace(/^["'“”'']+|["'“”'']+$/g, "");
+    s = s.replace(/\*\*|__|`/g, "");
+    s = s.replace(/[—–]/g, ",");
+    s = s.replace(/[“”]/g, '"').replace(/[‘’]/g, "'");
+    s = s.replace(/^#+\s*/gm, "");
+    s = s.replace(/^(Answer|Response|Reply)\s*[:：]\s*/i, "");
+    s = s.replace(/\s+/g, " ").trim();
+    return s;
+  }
+
+  function findCommentFrame() {
+    const frames = Array.from(document.querySelectorAll("iframe"));
+    return (
+      frames.find((f) => /bbs\.unipus\.cn|discuss/i.test(f.src || "")) ||
+      frames.find((f) => /bbs\.unipus\.cn|discuss/i.test(f.id || "")) ||
+      null
+    );
+  }
+
+  function hasLocalCommentBox() {
+    return !!document.querySelector(
+      ".ds-discussion-bottom-textArea textarea, textarea[placeholder*='评论'], textarea[placeholder*='回复']"
+    );
+  }
+
+  // 父页 → iframe：把文字送进去，等它填完并发布
+  function fillCommentInFrame(frame, text) {
+    return new Promise((resolve) => {
+      const win = frame.contentWindow;
+      if (!win) return resolve(false);
+      let settled = false;
+      const onMsg = (e) => {
+        const d = e.data;
+        if (!d || d.__unipusComment !== "done") return;
+        settled = true;
+        window.removeEventListener("message", onMsg);
+        resolve(Boolean(d.ok));
+      };
+      window.addEventListener("message", onMsg);
+      try {
+        win.postMessage({ __unipusComment: "fill", text }, "*");
+      } catch (_) {
+        window.removeEventListener("message", onMsg);
+        return resolve(false);
+      }
+      setTimeout(() => {
+        if (settled) return;
+        window.removeEventListener("message", onMsg);
+        resolve(false);
+      }, 15000);
+    });
+  }
+
+  // iframe 侧：收到文字后填入并点发布
+  window.addEventListener("message", async (e) => {
+    const d = e.data;
+    if (!d || d.__unipusComment !== "fill") return;
+    if (e.source === window) return; // 只处理来自父页的消息
+    const ta = document.querySelector(
+      ".ds-discussion-bottom-textArea textarea, textarea[placeholder*='评论'], textarea[placeholder*='回复'], textarea"
+    );
+    let ok = false;
+    if (ta) {
+      try {
+        await fillInput(ta, String(d.text || "").trim());
+        await sleep(400);
+        const btns = Array.from(
+          document.querySelectorAll(".student-btns-submit button, .btns-submit button, button")
+        ).filter(isElementVisible);
+        const pub = btns.find((b) => /发\s*布|发表|提交|回复/i.test(b.textContent || ""));
+        if (pub) {
+          pub.click();
+          await sleep(800);
+          await confirmAnyDialog(2000);
+          ok = true;
+        }
+      } catch (_) {
+        ok = false;
+      }
+    }
+    try {
+      e.source.postMessage({ __unipusComment: "done", ok }, "*");
+    } catch (_) {}
+  });
+
+  async function publishLocalComment(ta) {
+    await sleep(400);
+    const btns = Array.from(
+      document.querySelectorAll(".student-btns-submit button, .btns-submit button, button")
+    ).filter(isElementVisible);
+    const pub = btns.find((b) => /发\s*布|发表|提交|回复/i.test(b.textContent || ""));
+    if (!pub) return false;
+    pub.click();
+    await sleep(800);
+    await confirmAnyDialog(2000);
+    return true;
+  }
+
+  async function handleCommentPage(settings) {
+    const localBox = hasLocalCommentBox()
+      ? document.querySelector(
+          ".ds-discussion-bottom-textArea textarea, textarea[placeholder*='评论'], textarea[placeholder*='回复']"
+        )
+      : null;
+    const frame = localBox ? null : findCommentFrame();
+
+    if (!localBox && !frame) {
+      sendLog("warning", "评论题：页面里既没有输入框也没有讨论区 iframe，跳过");
+      return false;
+    }
+
+    // 生成文字：题目素材可能在父页，也可能在 iframe 里
+    let material =
+      document.querySelector(".discussion-title")?.textContent ||
+      document.querySelector(".text-material-wrapper")?.textContent ||
+      document.querySelector(".component-htmlview")?.textContent ||
+      "";
+    let text = "";
+    if (config && config.apiKey && config.baseUrl && config.model) {
+      try {
+        text = await callBackgroundAI(buildCommentPrompt(material));
+        text = cleanCommentText(text);
+      } catch (e) {
+        sendLog("warning", `生成评论失败: ${e.message}`);
+      }
+    } else {
+      sendLog("warning", "评论题：没有配置模型，无法生成内容");
+    }
+    if (!text) {
+      sendLog("warning", "评论题未生成内容，跳过发布");
+      return false;
+    }
+    sendLog("info", `评论内容（${text.split(/\s+/).length} 词）：${text.slice(0, 80)}…`);
+
+    let ok = false;
+    if (localBox) {
+      await fillInput(localBox, text);
+      ok = await publishLocalComment(localBox);
+      if (!ok) sendLog("warning", "评论题：没找到发布按钮");
+    } else {
+      sendLog("info", "评论题在 iframe 内，转交子页填写发布");
+      ok = await fillCommentInFrame(frame, text);
+      if (!ok) sendLog("warning", "评论题：子页没有回报成功");
+    }
+
+    if (!ok) return false;
+    sendLog("success", "评论已发布");
+    if (settings.commentWait > 0) await waitAuto(settings.commentWait * 1000);
+    return true;
+  }
+  // 通过 background 调 AI（复用已有消息通道）
+  function callBackgroundAI(prompt) {
+    return new Promise((resolve, reject) => {
+      chrome.runtime.sendMessage(
+        { action: "callAI", config, prompt },
+        (resp) => {
+          if (chrome.runtime.lastError) return reject(new Error(chrome.runtime.lastError.message));
+          if (!resp || !resp.success) return reject(new Error(resp?.error || "AI 调用失败"));
+          resolve(resp.data);
+        }
+      );
+    });
+  }
+
+  // 可中断等待：点「停止」后马上退出，不用等满秒数
+  async function waitAuto(ms) {
+    const end = Date.now() + ms;
+    while (Date.now() < end) {
+      if (autoAbort || !autoLoopActive) return false;
+      await sleep(Math.min(300, Math.max(0, end - Date.now())));
+    }
+    return !autoAbort;
+  }
+  // 自动循环的状态
+  let autoLoopActive = false;
+  let autoAbort = false;
+  let autoLoopRounds = 0;
+  let stuckRounds = 0;
+  const AUTO_LOOP_MAX = 200;
+  const STUCK_LIMIT = 3;
+
+  // 面板点「开始」时的总流程
+  async function handleStartFlow() {
+    const settings = await loadAutoSettings();
+    autoAbort = false;
+    autoLoopActive = Boolean(settings.enabled);
+    autoLoopRounds = 0;
+    stuckRounds = 0;
+
+    if (!autoLoopActive) {
+      await legacyAnswerOnce(settings);
+      return;
+    }
+
+    sendLog("info", "自动下一题已开启，开始循环");
+    await runAutoRoundSafe(settings);
+  }
+
+  // 循环之外的单次答题（自动下一题关掉时）
+  function legacyAnswerOnce(settings) {
+    return new Promise((resolve) => {
+      handleScan((scanResult) => {
+        if (scanResult && scanResult.success) {
+          startAnswering().then(resolve);
+        } else if (scanResult?.referenceOnly) {
+          resolve();
+        } else {
+          sendLog("warning", scanResult?.message || "扫描未发现题目");
+          sendComplete();
+          resolve();
+        }
+      });
+    });
+  }
+
+  // 单轮异常保护：出错只记日志并继续，避免循环静默中断导致按钮卡在「停止」
+  async function runAutoRoundSafe(settings) {
+    try {
+      await runAutoRound(settings);
+    } catch (e) {
+      sendLog("error", "循环异常：" + (e && e.message ? e.message : e));
+      stuckRounds++;
+      if (stuckRounds >= STUCK_LIMIT) {
+        autoLoopActive = false;
+        sendComplete();
+        return;
+      }
+      await sleep(1500);
+      if (autoLoopActive) await runAutoRoundSafe(settings);
+    }
+  }
+  // 跑一轮：识别页面类型 → 作答/等待/跳过 → 提交 → 切换 → 递归
+  // 扫描当前页并作答，返回是否真的填进去了东西（决定能不能提交）
+  async function answerCurrentPage() {
+    let hasAnswer = false;
+    await new Promise((resolve) => {
+      handleScan((scanResult) => {
+        if (scanResult && scanResult.success) {
+          startAnswering().then(() => {
+            hasAnswer = true;
+            resolve();
+          });
+        } else if (scanResult && scanResult.referenceOnly) {
+          resolve();
+        } else {
+          sendLog("warning", (scanResult && scanResult.message) || "扫描未发现题目");
+          resolve();
+        }
+      });
+    });
+    const ok = hasAnswer && answeredCount > 0;
+    if (!ok) sendLog("info", "没有有效答案，跳过提交");
+    return ok;
+  }
+  async function runAutoRound(settings) {
+    if (!autoLoopActive) return;
+    autoLoopRounds++;
+    if (autoLoopRounds > AUTO_LOOP_MAX) {
+      sendLog("warning", `达到 ${AUTO_LOOP_MAX} 轮上限，停止`);
+      autoLoopActive = false;
+      sendComplete();
+      return;
+    }
+
+    const kind = detectPageKind();
+    sendLog("info", `第 ${autoLoopRounds} 轮 · ${kind}`);
+
+    let moved = false;
+
+    if (kind === "video") {
+      await handleVideoPage(settings);
+      moved = await advanceAfterDone(settings, false);
+    } else if (kind === "video_question") {
+      sendLog("info", "视频混合题：先播完视频，再作答");
+      await handleVideoPage(settings, { skipTailWait: true });
+      moved = await advanceAfterDone(settings, await answerCurrentPage());
+    } else if (kind === "oral") {
+      sendLog("info", "语音题：跳过");
+      moved = await advanceAfterDone(settings, false);
+    } else if (kind === "comment") {
+      await handleCommentPage(settings);
+      moved = await advanceAfterDone(settings, false);
+    } else if (kind === "vocabulary") {
+      await handleVocabularyPage(settings);
+      moved = await advanceAfterDone(settings, false);
+    } else if (kind === "reading") {
+      sendLog("info", `阅读题：停留 ${settings.readingWait} 秒`);
+      if (settings.readingWait > 0) await waitAuto(settings.readingWait * 1000);
+      moved = await advanceAfterDone(settings, false);
+    } else if (kind === "material") {
+      sendLog("info", `材料题：停留 ${settings.materialWait} 秒`);
+      if (settings.materialWait > 0) await waitAuto(settings.materialWait * 1000);
+      moved = await advanceAfterDone(settings, false);
+    } else {
+      // 普通题目：扫描 → 答题 → 有答案才提交
+      moved = await advanceAfterDone(settings, await answerCurrentPage());
+    }
+
+    if (!autoLoopActive) return;
+
+    if (!moved) {
+      stuckRounds++;
+      sendLog("warning", `本轮没有切换成功（${stuckRounds}/${STUCK_LIMIT}），重试`);
+      if (stuckRounds >= STUCK_LIMIT) {
+        sendLog("info", "连续多轮无进展，自动循环结束");
+        autoLoopActive = false;
+        sendComplete();
+        return;
+      }
+      await sleep(1500);
+      await runAutoRoundSafe(settings);
+      return;
+    }
+
+    stuckRounds = 0;
+    await sleep(1200);
+    if (!autoLoopActive) return;
+    await runAutoRoundSafe(settings);
+  }
+
+  // 面板的「自动下一步」按钮：只做一次推进，不重新答题
+  async function runAutoAdvanceOnly() {
+    const settings = await loadAutoSettings();
+    await advanceAfterDone(settings, true);
+    return true;
+  }
+
   // Stop answering
   function stopAnswering() {
     isRunning = false;
+    autoAbort = true;
+    autoLoopActive = false;
   }
 
   // 逐题获取AI答案（只发送单道题目，不发送整页HTML）

@@ -87,6 +87,75 @@
           </button>
         </div>
         <div class="modal-body">
+          <div class="auto-next-panel">
+            <div class="section-header">
+              <div class="auto-next-title">
+                <span>自动下一题</span>
+                <span class="auto-next-scope">U校园 Web 版</span>
+              </div>
+              <label class="switch">
+                <input type="checkbox" id="autoNextEnabled" />
+                <span class="slider"></span>
+              </label>
+            </div>
+            <p class="auto-next-desc">
+              适用于 U校园（uai.unipus.cn）网页版。开启后答题完成会自动提交并切到下一题，
+              视频、语音、评论、单词卡、阅读与材料页按类型分别处理。
+            </p>
+
+            <div class="auto-timing-box" id="autoTimingBox" hidden>
+              <div class="form-group">
+                <label for="autoSubmitWait">提交前等待（秒）</label>
+                <input type="number" id="autoSubmitWait" min="0" max="120" step="1" value="1" />
+                <p class="field-hint">留一点时间让输入落库，一般 1 秒即可</p>
+              </div>
+              <div class="form-group">
+                <label for="autoPostSubmitWait">提交后等待（秒）再切题</label>
+                <input type="number" id="autoPostSubmitWait" min="0" max="300" step="1" value="10" />
+                <p class="field-hint warn">部分题目提交有延迟，过短会切走又被弹回；过快也容易触发风控</p>
+              </div>
+              <div class="form-group">
+                <label for="autoReadingWait">阅读题停留（秒）</label>
+                <input type="number" id="autoReadingWait" min="0" max="300" step="1" value="30" />
+                <p class="field-hint warn">停留时间不足时平台可能不计入学习时长</p>
+              </div>
+              <div class="form-group">
+                <label for="autoMaterialWait">材料题停留（秒）</label>
+                <input type="number" id="autoMaterialWait" min="0" max="300" step="1" value="15" />
+                <p class="field-hint warn">停留时间不足时平台可能不计入学习时长</p>
+              </div>
+              <div class="form-group">
+                <label for="autoVideoWait">视频播完后等待（秒）</label>
+                <input type="number" id="autoVideoWait" min="0" max="60" step="1" value="3" />
+              </div>
+              <div class="form-group">
+                <label for="autoCommentWait">评论发布后等待（秒）</label>
+                <input type="number" id="autoCommentWait" min="0" max="120" step="1" value="8" />
+              </div>
+              <button class="btn btn-outline btn-block" id="autoRestoreDefaults" type="button">
+                恢复默认时间
+              </button>
+            </div>
+
+            <div class="config-status" id="autoNextStatus"></div>
+          </div>          <div class="prompt-panel">
+            <div class="section-header">
+              <span>提示词</span>
+              <button class="btn-text" id="promptRestore" type="button">恢复默认</button>
+            </div>
+            <p class="auto-next-desc">
+              不是每份作业都用英文，这里可以改语言和要求。改动即时生效，不用重开页面。
+            </p>
+            <div class="form-group">
+              <label for="promptComment">评论题提示词（<code>{material}</code> 会替换成题目）</label>
+              <textarea id="promptComment" rows="7" spellcheck="false"></textarea>
+            </div>
+            <div class="form-group">
+              <label for="promptAnswerExtra">所有题目的附加要求</label>
+              <textarea id="promptAnswerExtra" rows="3" spellcheck="false"></textarea>
+              <p class="field-hint">会追加到每道题的提示词末尾，例如指定用中文回答、限制字数</p>
+            </div>
+          </div>
           <div class="model-list" id="modelList"></div>
           <button class="btn btn-outline btn-block" id="addModelBtn">
             <svg width="16" height="16" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 4v16m8-8H4" /></svg>

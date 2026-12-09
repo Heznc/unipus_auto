@@ -41,6 +41,7 @@ const copyRecordingBtn = document.getElementById("copyRecordingBtn");
 let isRunning = false;
 let hasScanned = false;
 let runningFrameId = 0;
+let runningTabId = null;
 let recordingCopyText = "";
 
 // Built-in default model — DeepSeek Flash
@@ -57,6 +58,7 @@ const BUILTIN_MODEL = {
 // Initialize
 document.addEventListener("DOMContentLoaded", async () => {
   await initModels();
+  await restoreRunningState();
 
   // Check active session
   const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
@@ -70,7 +72,7 @@ document.addEventListener("DOMContentLoaded", async () => {
         answeredCount.textContent = response.answeredCount || 0;
 
         if (response.isRunning) {
-          setRunningState(true);
+          setRunningState(true, tabs[0].id, frameId);
           addLog("info", "检测到正在运行的任务");
         } else if (response.questionCount > 0) {
           hasScanned = true;
@@ -85,8 +87,178 @@ document.addEventListener("DOMContentLoaded", async () => {
 function openModal() {
   settingsModal.classList.add("open");
   renderModelList();
+  loadAutoNextSettings();
+  loadPromptSettings();
 }
 
+// --- 自动下一题设置 ---
+const AUTO_SETTINGS_KEY = "autoNextSettings";
+const AUTO_DEFAULTS = {
+  enabled: false,
+  submitWait: 1,
+  postSubmitWait: 10,
+  readingWait: 30,
+  materialWait: 15,
+  videoTailWait: 3,
+  commentWait: 8,
+};
+const autoEls = {
+  enabled: document.getElementById("autoNextEnabled"),
+  submitWait: document.getElementById("autoSubmitWait"),
+  postSubmitWait: document.getElementById("autoPostSubmitWait"),
+  readingWait: document.getElementById("autoReadingWait"),
+  materialWait: document.getElementById("autoMaterialWait"),
+  videoWait: document.getElementById("autoVideoWait"),
+  commentWait: document.getElementById("autoCommentWait"),
+  status: document.getElementById("autoNextStatus"),
+  timingBox: document.getElementById("autoTimingBox"),
+  restore: document.getElementById("autoRestoreDefaults"),
+};
+
+// 只有开关打开时才展开时间设置
+function syncAutoTimingVisibility() {
+  if (!autoEls.timingBox) return;
+  const on = Boolean(autoEls.enabled?.checked);
+  autoEls.timingBox.hidden = !on;
+}
+
+function applyAutoSettingsToForm(s) {
+  const src = { ...AUTO_DEFAULTS, ...(s || {}) };
+  if (autoEls.enabled) autoEls.enabled.checked = Boolean(src.enabled);
+  autoEls.submitWait.value = src.submitWait;
+  autoEls.postSubmitWait.value = src.postSubmitWait;
+  autoEls.readingWait.value = src.readingWait;
+  autoEls.materialWait.value = src.materialWait;
+  autoEls.videoWait.value = src.videoTailWait;
+  autoEls.commentWait.value = src.commentWait;
+  syncAutoTimingVisibility();
+}
+
+function renderAutoStatus(s) {
+  if (!autoEls.status) return;
+  if (!s.enabled) {
+    autoEls.status.textContent = "已关闭";
+    return;
+  }
+  autoEls.status.textContent =
+    `已开启（提交前 ${s.submitWait}s / 提交后 ${s.postSubmitWait}s / 阅读 ${s.readingWait}s / 材料 ${s.materialWait}s）`;
+}
+
+async function loadAutoNextSettings() {
+  try {
+    const r = await chrome.storage.local.get([AUTO_SETTINGS_KEY]);
+    const s = { ...AUTO_DEFAULTS, ...(r[AUTO_SETTINGS_KEY] || {}) };
+    applyAutoSettingsToForm(s);
+    renderAutoStatus(s);
+  } catch (e) {
+    console.warn("[popup] 读取自动设置失败:", e);
+  }
+}
+
+async function saveAutoNextSettings() {
+  const num = (el, d) => {
+    const n = Number(el?.value);
+    return Number.isFinite(n) && n >= 0 ? n : d;
+  };
+  const settings = {
+    enabled: Boolean(autoEls.enabled?.checked),
+    submitWait: num(autoEls.submitWait, AUTO_DEFAULTS.submitWait),
+    postSubmitWait: num(autoEls.postSubmitWait, AUTO_DEFAULTS.postSubmitWait),
+    readingWait: num(autoEls.readingWait, AUTO_DEFAULTS.readingWait),
+    materialWait: num(autoEls.materialWait, AUTO_DEFAULTS.materialWait),
+    videoTailWait: num(autoEls.videoWait, AUTO_DEFAULTS.videoTailWait),
+    commentWait: num(autoEls.commentWait, AUTO_DEFAULTS.commentWait),
+  };
+  try {
+    await chrome.storage.local.set({ [AUTO_SETTINGS_KEY]: settings });
+    renderAutoStatus(settings);
+  } catch (e) {
+    if (autoEls.status) autoEls.status.textContent = "保存失败：" + e.message;
+  }
+}
+
+["submitWait", "postSubmitWait", "readingWait", "materialWait", "videoWait", "commentWait"].forEach((k) => {
+  const el = autoEls[k];
+  if (!el) return;
+  el.addEventListener("input", saveAutoNextSettings);
+});
+
+if (autoEls.enabled) {
+  autoEls.enabled.addEventListener("change", () => {
+    syncAutoTimingVisibility();
+    saveAutoNextSettings();
+  });
+}
+
+if (autoEls.restore) {
+  autoEls.restore.addEventListener("click", async () => {
+    // 恢复默认但保留当前开关状态
+    const keepEnabled = Boolean(autoEls.enabled?.checked);
+    applyAutoSettingsToForm({ ...AUTO_DEFAULTS, enabled: keepEnabled });
+    await saveAutoNextSettings();
+  });
+}
+// --- 可编辑提示词 ---
+const PROMPT_KEY = "promptSettings";
+const PROMPT_DEFAULTS = {
+  comment: [
+    "你在替一名大学生回复课堂讨论区。要求：",
+    "1. 用与讨论题目相同的语言回答；题目是中文就用中文，是英文就用英文",
+    "2. 2 到 3 句，40 到 70 词，口语一点，像学生随手写的，不要写成作文",
+    "3. 不要用破折号、分号、括号堆砌；不要 markdown、不要 emoji、不要编号",
+    "4. 不要用 In conclusion / Moreover / Furthermore / delve 这类书面套话",
+    "5. 不要提到 AI、不要说自己是被生成的",
+    "6. 只输出正文，不要任何解释或标题",
+    "",
+    "讨论题目：",
+    "{material}",
+  ].join("\n"),
+  answerExtra: "答案语言与题目保持一致：中文题目用中文作答，英文题目用英文作答。",
+};
+const promptEls = {
+  comment: document.getElementById("promptComment"),
+  answerExtra: document.getElementById("promptAnswerExtra"),
+  restore: document.getElementById("promptRestore"),
+};
+
+function applyPromptToForm(s) {
+  const src = { ...PROMPT_DEFAULTS, ...(s || {}) };
+  if (promptEls.comment) promptEls.comment.value = src.comment;
+  if (promptEls.answerExtra) promptEls.answerExtra.value = src.answerExtra;
+}
+
+async function loadPromptSettings() {
+  try {
+    const r = await chrome.storage.local.get([PROMPT_KEY]);
+    applyPromptToForm(r[PROMPT_KEY] || {});
+  } catch (e) {
+    console.warn("[popup] 读取提示词失败:", e);
+    applyPromptToForm({});
+  }
+}
+
+async function savePromptSettings() {
+  const settings = {
+    comment: promptEls.comment ? promptEls.comment.value : PROMPT_DEFAULTS.comment,
+    answerExtra: promptEls.answerExtra
+      ? promptEls.answerExtra.value
+      : PROMPT_DEFAULTS.answerExtra,
+  };
+  try {
+    await chrome.storage.local.set({ [PROMPT_KEY]: settings });
+  } catch (e) {
+    console.warn("[popup] 保存提示词失败:", e);
+  }
+}
+
+if (promptEls.comment) promptEls.comment.addEventListener("input", savePromptSettings);
+if (promptEls.answerExtra) promptEls.answerExtra.addEventListener("input", savePromptSettings);
+if (promptEls.restore) {
+  promptEls.restore.addEventListener("click", async () => {
+    applyPromptToForm(PROMPT_DEFAULTS);
+    await savePromptSettings();
+  });
+}
 function closeModal() {
   settingsModal.classList.remove("open");
 }
@@ -444,12 +616,22 @@ async function injectContentScript(tabId, frameId = 0) {
 startBtn.addEventListener("click", async () => {
   if (isRunning) {
     // 暂停
+    const targetTab = runningTabId;
+    const targetFrame = runningFrameId;
     setRunningState(false);
-    addLog("warning", "已暂停答题");
-    const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
-    if (tabs[0]) {
-      chrome.tabs.sendMessage(tabs[0].id, { action: "stop" }, { frameId: runningFrameId });
-    }
+    addLog("warning", "已停止自动答题");
+    try {
+      const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
+      const tabId = targetTab ?? tabs[0]?.id;
+      if (tabId != null) {
+        chrome.tabs.sendMessage(
+          tabId,
+          { action: "stop" },
+          { frameId: targetFrame || 0 },
+          () => void chrome.runtime.lastError
+        );
+      }
+    } catch (_) {}
     return;
   }
 
@@ -490,8 +672,8 @@ startBtn.addEventListener("click", async () => {
     return;
   }
 
-  setRunningState(true);
   runningFrameId = frameId;
+  setRunningState(true, tab.id, frameId);
   addLog("info", "🚀 开始自动答题");
   chrome.tabs.sendMessage(
     tab.id,
@@ -506,19 +688,53 @@ startBtn.addEventListener("click", async () => {
   );
 });
 
-function setRunningState(active) {
+function setRunningState(active, tabId = null, frameId = 0) {
   isRunning = active;
   if (active) {
-    startBtnText.textContent = "暂停答题";
+    if (tabId != null) {
+      runningTabId = tabId;
+      runningFrameId = frameId;
+    }
+    startBtnText.textContent = "停止答题";
     startBtn.classList.remove("btn-primary");
     startBtn.classList.add("btn-warning");
     updateStatus("running", "答题中...");
+    chrome.storage.local
+      .set({ autoRunningState: { tabId: runningTabId, frameId: runningFrameId } })
+      .catch(() => {});
   } else {
     startBtnText.textContent = "自动答题";
     startBtn.classList.remove("btn-warning");
     startBtn.classList.add("btn-primary");
     updateStatus("ready", "就绪");
+    chrome.storage.local.remove("autoRunningState").catch(() => {});
   }
+}
+
+// 面板重开时恢复真实状态：正在跑就显示「停止答题」
+async function restoreRunningState() {
+  try {
+    const r = await chrome.storage.local.get(["autoRunningState"]);
+    const st = r.autoRunningState;
+    if (!st || st.tabId == null) return;
+    const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
+    if (!tabs[0] || tabs[0].id !== st.tabId) return;
+
+    // 向页面确认循环是否真的还在跑，避免循环结束后按钮卡在「停止」
+    const state = await new Promise((resolve) => {
+      chrome.tabs.sendMessage(
+        st.tabId,
+        { action: "getAutoState" },
+        { frameId: st.frameId || 0 },
+        (resp) => resolve(chrome.runtime.lastError ? null : resp)
+      );
+    });
+    if (state && state.loopActive) {
+      setRunningState(true, st.tabId, st.frameId || 0);
+    } else {
+      chrome.storage.local.remove("autoRunningState").catch(() => {});
+    }
+  } catch (_) {}
 }
 
 // --- Helpers ---
